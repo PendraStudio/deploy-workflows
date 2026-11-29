@@ -1,5 +1,6 @@
 # Centrale Vercel-deploy voor alle PendraStudio-sites.
 # main => productie, pull request => preview. Gewone branch-pushes bouwen niet (spaart Actions-minuten).
+# Staat precies dezelfde versie van de site al online, dan wordt er niet opnieuw gebouwd (zie 'Vingerafdruk').
 name: Vercel deploy (centraal)
 
 on:
@@ -40,11 +41,51 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Niets bouwen als er niets veranderd is dat in de site terechtkomt.
+      # Vingerafdruk = alle bestanden in de repo, behalve documentatie (*.md in de hoofdmap, docs/), afspraken
+      # voor Claude (.claude/, CLAUDE.md, AGENTS.md), tests/ en .github/. Teksten als .md in mappen (bv. een
+      # blog) tellen wél mee. Is precies deze vingerafdruk al eens gelukt online
+      # gezet voor dezelfde omgeving (productie, of de preview van deze pull request), dan slaan bouwen en
+      # deploy over. Met de hand starten (Run workflow) deployt altijd.
+      - name: Vingerafdruk van de site
+        id: vinger
+        env:
+          IS_PRODUCTIE: ${{ github.ref_name == inputs.production-branch }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          V=$(git ls-files -s -- . ':(exclude,glob)*.md' ':(exclude,glob)**/CLAUDE.md' ':(exclude,glob)**/AGENTS.md' \
+            ':(exclude)docs' ':(exclude).claude' ':(exclude)tests' ':(exclude).github' \
+            | git hash-object --stdin)
+          echo "hash=$V" >> "$GITHUB_OUTPUT"
+          # branchnaam alleen als veilige sleutel gebruiken (letters, cijfers, - en _)
+          if [ "$IS_PRODUCTIE" = "true" ]; then PLEK=productie; else PLEK="preview-$(printf '%s' "$BRANCH" | tr -c 'A-Za-z0-9_-' '_')"; fi
+          echo "plek=$PLEK" >> "$GITHUB_OUTPUT"
+      - name: Al eens zo online gezet?
+        id: al
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/cache/restore@v4
+        with:
+          path: .pendra-gedeployd
+          key: gedeployd-${{ steps.vinger.outputs.plek }}-${{ steps.vinger.outputs.hash }}
+          lookup-only: true
+      - name: Overslaan?
+        id: nodig
+        run: |
+          if [ "${{ steps.al.outputs.cache-hit }}" = "true" ]; then
+            echo "Precies deze versie van de site staat al online (${{ steps.vinger.outputs.plek }}): niet opnieuw bouwen."
+            echo "### Overgeslagen: deze versie van de site staat al online" >> "$GITHUB_STEP_SUMMARY"
+            echo "doen=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "doen=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/setup-node@v4
+        if: steps.nodig.outputs.doen == 'true'
         with:
           node-version: ${{ inputs.node-version }}
 
       - name: Cache (npm + Vercel CLI)
+        if: steps.nodig.outputs.doen == 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -54,13 +95,31 @@ jobs:
           key: deps-${{ runner.os }}-${{ hashFiles('**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock', '**/bun.lockb', '**/bun.lock') }}
           restore-keys: deps-${{ runner.os }}-
 
+      # De build-cache van Next.js (en Vercel) tussen runs bewaren: een volgende build hoeft dan alleen
+      # te doen wat veranderd is. Per repo; bij een nieuwe lockfile begint hij opnieuw. Voor sites zonder
+      # Next.js is er niets te bewaren en doet deze stap niets.
+      - name: Build-cache (Next.js)
+        if: steps.nodig.outputs.doen == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            .next/cache
+            */.next/cache
+          key: next-${{ runner.os }}-${{ github.repository }}-${{ hashFiles('**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock', '**/bun.lockb', '**/bun.lock') }}-${{ github.sha }}
+          restore-keys: |
+            next-${{ runner.os }}-${{ github.repository }}-${{ hashFiles('**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock', '**/bun.lockb', '**/bun.lock') }}-
+            next-${{ runner.os }}-${{ github.repository }}-
+
       - name: Vercel CLI installeren
+        if: steps.nodig.outputs.doen == 'true'
         run: npm i -g vercel@latest --prefer-offline --no-audit --no-fund
 
       - name: Instellingen en env vars ophalen
+        if: steps.nodig.outputs.doen == 'true'
         run: vercel pull --yes --environment=$TARGET --token=${{ secrets.VERCEL_TOKEN }}
 
       - name: Build
+        if: steps.nodig.outputs.doen == 'true'
         run: |
           if [ "$TARGET" = "production" ]; then
             vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}
@@ -69,6 +128,7 @@ jobs:
           fi
 
       - name: Deploy
+        if: steps.nodig.outputs.doen == 'true'
         id: deploy
         run: |
           if [ "$TARGET" = "production" ]; then
@@ -80,7 +140,7 @@ jobs:
           echo "### Deployed ($TARGET): $URL" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Preview-link in de pull request
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && steps.nodig.outputs.doen == 'true'
         continue-on-error: true   # werkt alleen als de repo 'pull-requests: write' geeft (zie template)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -91,3 +151,14 @@ jobs:
           BODY=$(printf '**Preview klaar** ▲\n\n%s\n\n<sub>commit %s · deploy via PendraHQ</sub>' "$URL" "${SHA:0:7}")
           gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --edit-last --body "$BODY" 2>/dev/null \
             || gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body "$BODY"
+
+      # onthouden dat deze versie online staat (alleen na een gelukte deploy)
+      - name: Vingerafdruk onthouden
+        if: steps.nodig.outputs.doen == 'true' && success()
+        run: echo "${{ steps.deploy.outputs.url }}" > .pendra-gedeployd
+      - name: Vingerafdruk bewaren
+        if: steps.nodig.outputs.doen == 'true' && success()
+        uses: actions/cache/save@v4
+        with:
+          path: .pendra-gedeployd
+          key: gedeployd-${{ steps.vinger.outputs.plek }}-${{ steps.vinger.outputs.hash }}
