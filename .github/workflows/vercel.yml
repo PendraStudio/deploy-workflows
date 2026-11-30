@@ -84,9 +84,9 @@ jobs:
         id: deploy
         run: |
           if [ "$TARGET" = "production" ]; then
-            URL=$(vercel deploy --prebuilt --prod --token=${{ secrets.VERCEL_TOKEN }})
+            URL=$(vercel deploy --prebuilt --archive=tgz --prod --token=${{ secrets.VERCEL_TOKEN }})
           else
-            URL=$(vercel deploy --prebuilt --token=${{ secrets.VERCEL_TOKEN }})
+            URL=$(vercel deploy --prebuilt --archive=tgz --token=${{ secrets.VERCEL_TOKEN }})
           fi
           echo "url=$URL" >> "$GITHUB_OUTPUT"
           echo "### Deployed ($TARGET): $URL" >> "$GITHUB_STEP_SUMMARY"
