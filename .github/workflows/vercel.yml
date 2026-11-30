@@ -17,6 +17,11 @@ on:
         required: false
         type: string
         default: "22"
+      runs-on:
+        description: 'Runner als JSON. Standaard de eigen runner op de machine (0 GitHub-minuten). Reserve: ''"ubuntu-latest"'''
+        required: false
+        type: string
+        default: '["self-hosted","pendra-machine"]'
     secrets:
       VERCEL_TOKEN:
         required: true
@@ -25,7 +30,8 @@ on:
 
 jobs:
   deploy:
-    runs-on: ubuntu-latest
+    # Sinds 30-11-2026 op de eigen runner (Chris: GitHub Actions-minuten absoluut minimaal).
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
     # Toont de deploy als "Preview"/"Production" met link in de PR en op de repo-pagina (net als de Vercel Git-koppeling)
     environment:
       name: ${{ github.ref_name == inputs.production-branch && 'Production' || 'Preview' }}
@@ -44,7 +50,13 @@ jobs:
         with:
           node-version: ${{ inputs.node-version }}
 
+      # pnpm-projecten: op de eigen runner staat pnpm niet los, wel corepack.
+      - name: pnpm via corepack
+        run: corepack enable || true
+
+      # Op de eigen runner blijft ~/.npm tussen runs staan; de cache van GitHub is daar overbodig.
       - name: Cache (npm + Vercel CLI)
+        if: runner.environment == 'github-hosted'
         uses: actions/cache@v4
         with:
           path: |
@@ -88,6 +100,12 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          command -v gh >/dev/null || { echo "gh ontbreekt op deze runner; geen reactie in de PR"; exit 0; }
           BODY=$(printf '**Preview klaar** ▲\n\n%s\n\n<sub>commit %s · deploy via PendraHQ</sub>' "$URL" "${SHA:0:7}")
           gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --edit-last --body "$BODY" 2>/dev/null \
             || gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body "$BODY"
+
+      # Op een eigen runner blijft de werkmap staan: de opgehaalde instellingen en env vars (geheimen) altijd weghalen.
+      - name: Opruimen
+        if: always()
+        run: rm -rf .vercel .env .env.* || true
